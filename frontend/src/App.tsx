@@ -27,6 +27,7 @@ export default function App() {
   const [lectures, setLectures] = useState<Lecture[]>([]);
   const [review, setReview] = useState<Lecture[]>([]);
   const [lyricCount, setLyricCount] = useState(0);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [focus, setFocus] = useState<{ page: Page; id: number; token: number } | null>(null);
@@ -45,31 +46,34 @@ export default function App() {
 
   async function refresh() {
     lastFull.current = Date.now();
-    const [s, p, sp, lec, rev, lyrics] = await Promise.allSettled([
-      api.settings(),
-      api.pipeline(),
-      api.speakers(),
-      api.lectures(),
-      api.review(),
-      api.lyricPendings(),
+    setLoading(true);
+    const failures: unknown[] = [];
+    const track = <T,>(promise: Promise<T>, apply: (value: T) => void) =>
+      promise.then(apply, (reason) => {
+        failures.push(reason);
+      });
+    // Cada resposta aparece assim que chega: a mais lenta (ex.: /api/settings, que pode falar com o Google)
+    // não segura mais a tela inteira.
+    await Promise.all([
+      track(api.settings(), setSettings),
+      track(api.pipeline(), (value) => {
+        setPipeline(value);
+        running.current = value.running;
+      }),
+      track(api.speakers(), (value) => {
+        setSpeakers(value);
+        if (!booted.current) {
+          booted.current = true;
+          if (value.length === 0) setPage("speakers");
+        }
+      }),
+      track(api.lectures(), setLectures),
+      track(api.review(), setReview),
+      api.lyricPendings().then((rows) => setLyricCount(rows.length), () => undefined),
     ]);
-    if (s.status === "fulfilled") setSettings(s.value);
-    if (p.status === "fulfilled") {
-      setPipeline(p.value);
-      running.current = p.value.running;
-    }
-    if (sp.status === "fulfilled") {
-      setSpeakers(sp.value);
-      if (!booted.current) {
-        booted.current = true;
-        if (sp.value.length === 0) setPage("speakers");
-      }
-    }
-    if (lec.status === "fulfilled") setLectures(lec.value);
-    if (rev.status === "fulfilled") setReview(rev.value);
-    if (lyrics.status === "fulfilled") setLyricCount(lyrics.value.length);
-    const failed = [s, p, sp, lec, rev].find((item) => item.status === "rejected");
-    setError(failed && failed.status === "rejected" ? String(failed.reason instanceof Error ? failed.reason.message : failed.reason) : "");
+    setLoading(false);
+    const failed = failures[0];
+    setError(failed ? String(failed instanceof Error ? failed.message : failed) : "");
   }
 
   useEffect(() => {
@@ -170,7 +174,9 @@ export default function App() {
             </>
           ) : (
             <>
-              Drive {settings?.google_connected ? settings.google_account || "conectado" : "offline"} · {settings?.ai_provider}
+              {settings
+                ? `Drive ${settings.google_connected ? settings.google_account || "conectado" : "offline"} · ${settings.ai_provider}`
+                : "Verificando Drive…"}
             </>
           )}
         </div>
@@ -181,8 +187,8 @@ export default function App() {
             bible-notely / <b className="font-semibold text-fg">{pageLabel}</b>
           </div>
           <div className="flex gap-2">
-            <button className={btnGhost} onClick={() => void refresh()}>
-              atualizar
+            <button className={btnGhost} disabled={loading} onClick={() => void refresh()}>
+              {loading ? "carregando…" : "atualizar"}
             </button>
             {pipeline?.running && pipeline.auto ? (
               <button className={btnPrimary} disabled={pipeline.pause_requested} onClick={() => void pauseAuto()}>
