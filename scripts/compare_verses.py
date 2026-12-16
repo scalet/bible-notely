@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from backend.app.services import bible  # noqa: E402
+from backend.app.services.overlays import _verse_to_cues, pack_cues  # noqa: E402
 from backend.app.services import verses as new_verses  # noqa: E402
 from backend.app.services.textnorm import content_tokens, overlap_score  # noqa: E402
 
@@ -54,11 +55,24 @@ def make_loaders(offline: bool):
     return load_passage, fetch_chapter
 
 
-def cues_of(module, transcript: str, loaders) -> dict[str, float]:
-    """título da carta -> segundo em que ela entra."""
+def detect(module, transcript: str, loaders) -> list:
     load_passage, fetch_chapter = loaders
-    cues = module.detect_verse_cues(transcript, load_passage=load_passage, fetch_chapter=fetch_chapter)
-    return {cue.title: cue.start for cue in cues}
+    return module.detect_verse_cues(transcript, load_passage=load_passage, fetch_chapter=fetch_chapter)
+
+
+def cues_of(module, transcript: str, loaders) -> dict[str, float]:
+    """título da carta -> segundo em que ela entra (saída crua do detector)."""
+    return {cue.title: cue.start for cue in detect(module, transcript, loaders)}
+
+
+def on_screen(module, transcript: str, loaders) -> dict[str, float]:
+    """título -> primeiro segundo em que o versículo aparece no vídeo, depois do pack_cues."""
+    raw = detect(module, transcript, loaders)
+    cues = pack_cues([cue for item in raw for cue in _verse_to_cues(item)])
+    shown: dict[str, float] = {}
+    for cue in cues:
+        shown.setdefault(cue.title, cue.start)
+    return shown
 
 
 def keys(module, transcript: str, loaders) -> set[str]:
@@ -90,6 +104,10 @@ def explain_lost(title: str, at: float, transcript: str, fetch_chapter=None) -> 
             (overlap_score(content_tokens(s.text), wanted) for s in segments if at - 5 <= s.start <= at + 25),
             default=0.0,
         )
+        window = content_tokens(" ".join(s.text for s in segments if at - 5 <= s.start <= at + 55))
+        shared = set(window) & set(wanted)
+        if wanted and len(wanted) >= 4 and len(shared - new_verses._GENERIC) < 2:
+            return "só palavras genéricas em comum (" + ", ".join(sorted(shared)) + ")"
         if wanted and best < 0.34:
             return f"nenhuma linha da fala reproduz o versículo (melhor sobreposição {best:.2f})"
     return ""
@@ -105,33 +123,45 @@ def main() -> int:
 
     old = load_old(args.old_ref)
     loaders = make_loaders(args.offline)
-    lost_total, added_total, lectures_lost, explained = 0, 0, 0, 0
-    unexplained: list[tuple[str, str]] = []
+    totals = {"raw": [0, 0, 0, 0], "screen": [0, 0, 0, 0]}  # perdidos, novos, aulas com perda, explicados
+    unexplained: list[tuple[str, str, str]] = []
     for path in sorted(args.work.glob("*/*.txt")):
         if args.only and args.only not in path.parent.name:
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
-        before, after = cues_of(old, text, loaders), keys(new_verses, text, loaders)
-        lost, added = sorted(set(before) - after), sorted(after - set(before))
-        if not (lost or added):
-            continue
-        lost_total += len(lost)
-        added_total += len(added)
-        lectures_lost += bool(lost)
-        print(f"{path.parent.name}\n  perdidos ({len(lost)}): {', '.join(lost) or '-'}")
-        for title in lost:
-            reason = explain_lost(title, before[title], text, loaders[1])
-            if reason:
-                explained += 1
-            else:
-                unexplained.append((path.parent.name, title))
-            print(f"    - {title}: {reason or 'SEM MOTIVO AUTOMÁTICO'}")
-        print(f"  novos    ({len(added)}): {', '.join(added) or '-'}")
-    print(f"\nTOTAL: {lost_total} perdidos em {lectures_lost} aulas ({explained} com motivo automático); {added_total} novos")
+        views = {
+            "raw": (cues_of(old, text, loaders), cues_of(new_verses, text, loaders)),
+            "screen": (on_screen(old, text, loaders), on_screen(new_verses, text, loaders)),
+        }
+        lines: list[str] = []
+        for name, label in (("raw", "detector"), ("screen", "NA TELA (após pack_cues)")):
+            before, after = views[name]
+            lost, added = sorted(set(before) - set(after)), sorted(set(after) - set(before))
+            if not (lost or added):
+                continue
+            total = totals[name]
+            total[0] += len(lost)
+            total[1] += len(added)
+            total[2] += bool(lost)
+            lines.append(f"  [{label}] perdidos ({len(lost)}): {', '.join(lost) or '-'}")
+            for title in lost:
+                reason = explain_lost(title, before[title], text, loaders[1])
+                if reason:
+                    total[3] += 1
+                else:
+                    unexplained.append((name, path.parent.name, title))
+                lines.append(f"    - {title}: {reason or 'SEM MOTIVO AUTOMÁTICO'}")
+            lines.append(f"  [{label}] novos ({len(added)}): {', '.join(added) or '-'}")
+        if lines:
+            print(path.parent.name)
+            print("\n".join(lines))
+    for name, label in (("raw", "detector"), ("screen", "NA TELA")):
+        lost, added, lectures, explained = totals[name]
+        print(f"\nTOTAL {label}: {lost} perdidos em {lectures} aulas ({explained} com motivo automático); {added} novos")
     if unexplained:
         print("\nPerdidos sem motivo automático:")
-        for name, title in unexplained:
-            print(f"  {name}: {title}")
+        for name, lecture, title in unexplained:
+            print(f"  [{name}] {lecture}: {title}")
     return 0
 
 

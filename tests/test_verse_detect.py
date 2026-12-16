@@ -1,5 +1,6 @@
 import unittest
 
+from backend.app.services.overlays import _verse_to_cues, pack_cues
 from backend.app.services.verses import detect_verse_cues, parse_spoken_references
 
 SAMUEL = {
@@ -36,7 +37,24 @@ DEUTERONOMIO21 = {
     22: "E, quando em alguém houver pecado digno de morte, e for morto, e o pendurares num madeiro,",
     23: "O seu cadáver não permanecerá toda a noite no madeiro, mas certamente o enterrarás no mesmo dia; porquanto o que é pendurado é maldito de Deus.",
 }
+LUCAS24 = {
+    13: "E eis que, naquele mesmo dia, dois deles iam a uma aldeia chamada Emaús, que estava distante de Jerusalém sessenta estádios.",
+    14: "E iam falando entre si de tudo aquilo que havia sucedido.",
+    15: "E aconteceu que, enquanto conversavam e discutiam, o mesmo Jesus se aproximou e ia com eles.",
+    16: "Mas os seus olhos estavam como que fechados, para que o não conhecessem.",
+}
+JOAO3 = {
+    15: "Para que todo aquele que nele crê não pereça, mas tenha a vida eterna.",
+    16: "Porque Deus amou o mundo de tal maneira que deu o seu Filho unigênito, para que todo aquele que nele crê não pereça, mas tenha a vida eterna.",
+    17: "Porque Deus enviou o seu Filho ao mundo, não para que condenasse o mundo, mas para que o mundo fosse salvo por ele.",
+}
+EFESIOS1 = {n: f"Bendito seja o Deus e Pai de nosso Senhor Jesus Cristo, versículo {n} da bênção espiritual nos lugares celestiais." for n in range(1, 8)}
+EZEQUIEL38 = {1: "Veio mais a mim a palavra do Senhor, dizendo:"}
 CHAPTERS = {
+    ("Lucas", 24): LUCAS24,
+    ("João", 3): JOAO3,
+    ("Efésios", 1): EFESIOS1,
+    ("Ezequiel", 38): EZEQUIEL38,
     ("1 Samuel", 2): SAMUEL,
     ("Zacarias", 6): ZACARIAS,
     ("Salmos", 91): SALMOS,
@@ -58,6 +76,16 @@ def load_passage(book, chapter, verses):
 
 def fetch_chapter(book, chapter):
     return CHAPTERS.get((book, chapter)) or {}
+
+
+def screen(transcript):
+    """O que o vídeo mostra: (título, início) depois do empacotamento, na ordem da tela."""
+    raw = detect_verse_cues(transcript, load_passage=load_passage, fetch_chapter=fetch_chapter)
+    cues = pack_cues([cue for item in raw for cue in _verse_to_cues(item)])
+    firsts: dict[str, float] = {}
+    for cue in cues:
+        firsts.setdefault(cue.title, cue.start)
+    return list(firsts.items())
 
 
 def titles(transcript):
@@ -191,6 +219,80 @@ class DetectTest(unittest.TestCase):
     def test_spoken_verse_range_gives_one_cue_per_verse(self) -> None:
         found, _ = titles("[00:10:00] Salmo 91, versículo 11 e 12\n[00:10:10] vamos ler")
         self.assertEqual(found, ["Salmos 91:11", "Salmos 91:12"])
+
+
+class OnScreenTest(unittest.TestCase):
+    """Tudo medido depois do pack_cues: é o que o vídeo mostra."""
+
+    def test_range_verses_are_spread_in_order_not_stacked_at_the_announcement(self) -> None:
+        # 20260719_102413: "do versículo 13 ao 35"; a fala só reproduz o 13, os outros não casam com o texto.
+        shown = screen(
+            "[00:00:20] peço aos irmãos que abram, Lucas 24.\n"
+            "[00:00:36] Eu vou ler do versículo 13 ao 16.\n"
+            "[00:00:51] e eis que naquele mesmo dia dois deles iam a uma aldeia chamada Emaús\n"
+            "[00:01:20] eles conversavam sobre tudo\n[00:01:40] depois a conversa mudou\n[00:02:10] e eles seguiram o caminho"
+        )
+        self.assertEqual([title for title, _ in shown], [f"Lucas 24:{n}" for n in (13, 14, 15, 16)])
+        starts = [start for _, start in shown]
+        self.assertEqual(starts, sorted(starts))
+        self.assertGreater(starts[0], 36)
+        self.assertEqual(len(set(starts)), 4)  # ninguém no mesmo instante
+
+    def test_range_without_any_aligned_verse_still_shows_all_in_sequence(self) -> None:
+        shown = screen("[00:10:00] abram em Lucas 24\n[00:10:04] vamos ler do 13 ao 16\n[00:10:30] vamos orar")
+        self.assertEqual([title for title, _ in shown], [f"Lucas 24:{n}" for n in (13, 14, 15, 16)])
+        starts = [start for _, start in shown]
+        self.assertEqual(starts, sorted(starts))
+        self.assertGreater(starts[0], 10 * 60 + 4)
+
+    def test_rm5_reading_is_in_order_after_the_announcement(self) -> None:
+        shown = screen(
+            "[00:47:19] Por favor, abra sua Bíblia em Romanos capítulo 5\n"
+            "[00:47:24] Vamos ler do versículo 1 ao versículo 5\n[00:47:27] Diz a palavra do Senhor\n"
+            "[00:47:32] Romanos capítulo 5\n[00:47:33] Versículo 1\n[00:47:35] Ao versículo 5\n"
+            "[00:47:39] tendo sido justificados pela fé tenhamos paz com Deus por nosso Senhor Jesus Cristo\n"
+            "[00:47:52] e a paciência a experiência, e a experiência a esperança."
+        )
+        self.assertEqual([title for title, _ in shown], [f"Romanos 5:{n}" for n in range(1, 6)])
+        self.assertGreaterEqual(shown[0][1], 47 * 60 + 19)
+
+    def test_announced_verse_wins_over_its_neighbours(self) -> None:
+        # VID_20251214 @34:43: João 3:16 lido; 3:17 vem do entorno e não pode tomar o mesmo instante.
+        shown = dict(
+            screen(
+                "[00:34:40] poderia fazer a leitura de João 3,16?\n"
+                "[00:34:43] Porque Deus amou o mundo de tal maneira que deu o seu Filho unigênito\n"
+                "[00:34:48] para que todo aquele que nele crê não pereça, mas tenha a vida eterna\n"
+                "[00:34:52] porque Deus enviou o seu Filho ao mundo não para que condenasse o mundo"
+            )
+        )
+        self.assertIn("João 3:16", shown)
+        self.assertAlmostEqual(shown["João 3:16"], 34 * 60 + 43, delta=3)
+        if "João 3:17" in shown:
+            self.assertGreater(shown["João 3:17"], shown["João 3:16"] + 3)
+
+    def test_range_is_not_attached_to_a_chapter_the_speaker_corrected(self) -> None:
+        # 20260208_103020 @69:41: "Efésios capítulo 1 a 21" corrigido para "capítulo 5 versículos 1 a 21".
+        shown = screen(
+            "[01:09:41] Os Efésios capítulo 1 a 21\n[01:09:46] capítulo 5 versículos 1 a 21\n"
+            "[01:09:51] vai nos falar sobre sermos imitadores de Cristo\n"
+            "[01:09:58] não vou ler 21 versículos\n[01:10:00] mas leiam depois"
+        )
+        self.assertFalse([title for title, _ in shown if title.startswith("Efésios")])
+
+    def test_range_the_speaker_will_not_read_is_skipped(self) -> None:
+        shown = screen(
+            "[00:10:00] em Lucas 24 de 13 a 16\n[00:10:05] mas não vou ler hoje\n[00:10:09] leiam em casa"
+        )
+        self.assertEqual(shown, [])
+
+    def test_generic_words_do_not_make_a_card(self) -> None:
+        # VID_20251214 @5:50: "em 38 de Ezequiel" e só "palavra do Senhor ... diz" no comentário.
+        shown = screen(
+            "[00:05:50] Relembrando que a palavra do Senhor nos diz que em 38 de Ezequiel,\n"
+            "[00:05:55] que o senhor colocará ganchos em Gog."
+        )
+        self.assertEqual(shown, [])
 
 
 if __name__ == "__main__":

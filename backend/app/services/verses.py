@@ -53,6 +53,7 @@ _REF_REV = re.compile(
     rf"(?<![\w])(?:cap(?:itulo)?\s+)?(?P<ch>\d{{1,3}})\s+(?:de\s+)?(?P<book>(?:{_BOOK_RE}))\.?(?![\w])"
     rf"(?!\s*,\s*\d{{1,3}}\s*,\s*\d)"  # "12 de Zacarias, 13, 14": enumeração de capítulos, não leitura
 )
+_GENERIC = frozenset({"senhor", "deus", "palavra", "dizendo", "disse", "veio", "mim", "jesus", "cristo", "diz"})
 _ONE_CHAPTER_BOOKS = {"Obadias", "Filemom", "2 João", "3 João", "Judas"}
 # "do versículo 1 ao versículo 5", "de 1 a 5", "do 1 ao 5": a faixa anunciada depois do capítulo.
 _RANGE_VERSES = re.compile(
@@ -60,6 +61,8 @@ _RANGE_VERSES = re.compile(
     r"(?P<lo>\d{1,3})\s+(?:ao|a|ate|e)\s+(?:o\s+)?(?:vers(?:iculo|o)s?\s+)?(?P<hi>\d{1,3})(?!\d)"
 )
 _RANGE_SPAN = 40.0
+_CHAPTER_WORD = re.compile(r"\bcap(?:itulo)?\s+(\d{1,3})\b")
+_WONT_READ = re.compile(r"\bnao\s+(?:vou|vamos|iremos|precisa(?:mos)?|da\s+para)\s+ler\b")
 _FROM_VERSE = re.compile(r"a\s+partir\s+d[oe]s?\s+vers(?:iculo|o)s?\s+(?P<fv>\d{1,3})")
 # Segmentos vizinhos que formam uma frase só: o Whisper corta "1 Samuel" / "capítulo 2, versículo 35".
 _JOIN_SPAN = 15.0
@@ -95,6 +98,8 @@ class VerseCue:
     end: float
     title: str
     body: str
+    priority: int = 1  # 0: o versículo que o professor disse; ganha de quem foi achado em volta
+    order: tuple[int, int] = (0, 0)  # (capítulo, versículo)
 
 
 def _number_value(phrase: str) -> int | None:
@@ -245,6 +250,11 @@ def _clamp(start: float, end: float, floor: float = 6.0, ceiling: float = 22.0) 
 
 
 def _align(segments: list[Segment], origin: float, until: float, verse: str) -> tuple[float, float]:
+    return _align_found(segments, origin, until, verse) or (origin, origin + _verse_duration(verse))
+
+
+def _align_found(segments: list[Segment], origin: float, until: float, verse: str) -> tuple[float, float] | None:
+    """Trecho da fala que reproduz o versículo, ou None se nenhuma linha chega perto."""
     wanted = content_tokens(verse)
     best: Segment | None = None
     best_score = 0.0
@@ -258,7 +268,7 @@ def _align(segments: list[Segment], origin: float, until: float, verse: str) -> 
     if best is not None and best_score >= 0.34:
         ceiling = max(22.0, min(90.0, 6 + len(verse) / 12))
         return _clamp(best.start, best.end, ceiling=ceiling)
-    return origin, origin + _verse_duration(verse)
+    return None
 
 
 def _phrase_in_order(haystack: list[str], needle: list[str]) -> bool:
@@ -292,6 +302,9 @@ def _dense_run(window_tokens: list[str], verse_tokens: list[str], size: int, spa
     """`size` palavras do versículo, na ordem dele, dentro de `span` palavras seguidas da fala."""
     for index in range(len(verse_tokens) - size + 1):
         needle = verse_tokens[index : index + size]
+        # Palavras genéricas só identificam o versículo quando a fala começa por ele.
+        if index > 0 and sum(1 for token in needle if token not in _GENERIC) < 2:
+            continue
         for start in range(len(window_tokens)):
             if window_tokens[start] == needle[0] and _phrase_in_order(window_tokens[start : start + span], needle):
                 return True
@@ -302,20 +315,26 @@ def _quotes_verse(window_tokens: list[str], verse: str, *, min_shared: int = 3, 
                   strong: bool = False) -> bool:
     """O trecho falado cita o versículo. `strong` pede uma citação de verdade (leitura), não um comentário."""
     tokens = content_tokens(verse)
-    shared = len(set(window_tokens) & set(tokens))
+    common = set(window_tokens) & set(tokens)
+    shared = len(common)
     score = overlap_score(window_tokens, tokens)
+    generic_only = len(tokens) >= 4 and len(common - _GENERIC) < 2
+    if generic_only and not strong:
+        return False  # só palavras que abrem metade da Bíblia ("veio a mim a palavra do Senhor, dizendo")
     if strong:
-        if shared >= 5 and score >= 0.5:
+        if shared >= 5 and score >= 0.5 and not generic_only:
             return True
         if len(tokens) >= 4 and shared >= 4 and _dense_run(window_tokens, tokens, 4, 7):
             return True
-        return shared >= 4 and _paraphrase_cluster(window_tokens, tokens)
+        return shared >= 4 and not generic_only and _paraphrase_cluster(window_tokens, tokens)
     if shared >= max(4, min_shared) and score >= min_score:
         return True
     if shared < min_shared or len(tokens) < 3:
         return False
     for index in range(len(tokens) - 2):
-        if _phrase_in_order(window_tokens, tokens[index : index + 3]):
+        needle = tokens[index : index + 3]
+        # "palavra do Senhor ... dizendo" abre metade da Bíblia: três palavras assim não identificam o versículo.
+        if sum(1 for token in needle if token not in _GENERIC) >= 2 and _phrase_in_order(window_tokens, needle):
             return True
     return False
 
@@ -380,14 +399,39 @@ def _collect_mentions(segments: list[Segment]) -> list[_Mention]:
             and abs(rat - at) <= 30
         ]
 
-    def range_after(at: float) -> str:
-        nearby = " ".join(s.text for s in segments if at <= s.start <= at + _RANGE_SPAN)
-        return _verse_range(nearby) or ""
+    def range_after(at: float, book: str, chapter: int) -> str:
+        """Faixa dita logo depois de `at` que pertence a esta passagem.
+
+        Vale só se nenhuma outra passagem (outro livro ou capítulo, também sem o livro: "capítulo 5")
+        foi dita antes da faixa, e se o professor não disse que não vai lê-la.
+        """
+        rows = [s for s in segments if at <= s.start <= at + _RANGE_SPAN]
+
+        def other_passage(texts: list[str]) -> bool:
+            for text in texts:
+                if any((b, c) != (book, chapter) for b, c, _v in parse_spoken_references(text)):
+                    return True
+                if any(int(n) != chapter for n in _CHAPTER_WORD.findall(spoken_numbers_to_digits(text))):
+                    return True
+            return False
+
+        for index, row in enumerate(rows):
+            # A faixa pode vir cortada em duas linhas ("versículo 1" / "ao versículo 5").
+            for upto in (index + 1, index + 2):
+                span = rows[index:upto]
+                found = _verse_range(" ".join(r.text for r in span))
+                if not found:
+                    continue
+                if other_passage([r.text for r in rows[:upto]]):
+                    return ""
+                around = " ".join(r.text for r in rows[max(0, index - 1) : upto + 3] if r.start - row.start <= 15)
+                return "" if _WONT_READ.search(_fold(around)) else found
+        return ""
 
     mentions: list[_Mention] = []
     for at, book, chapter, verses in raw:
         # Capítulo anunciado e faixa dita logo depois ("Romanos 5 ... do versículo 1 ao 5"): leitura de faixa.
-        verses = verses or range_after(at)
+        verses = verses or range_after(at, book, chapter)
         if verses:
             if any(
                 m.verses == verses and (m.book, m.chapter) == (book, chapter) and at - m.last <= 20
@@ -513,40 +557,109 @@ def _read_verses(
     return sorted([(*hit, True) for hit in strong] + [(*hit, False) for hit in near])
 
 
+def _min_screen_time(text: str) -> float:
+    """Tempo mínimo que a carta fica na tela (5 s por página de 3 linhas de 42 caracteres)."""
+    return 5.0 * max(1, -(-len(text) // 126))
+
+
+def _place_range(
+    segments: list[Segment], items: list[tuple[int, str]], origin: float
+) -> list[tuple[int, str, float, float]]:
+    """Cada versículo da faixa onde ele é lido, na ordem. (número, texto, início, fim).
+
+    O que a fala não reproduz entra logo depois do anterior (ou entre os vizinhos que acharam
+    lugar), nunca no instante do anúncio, senão a faixa inteira empilha ali e o empacotamento só
+    deixa o último.
+    """
+    found: list[tuple[float, float] | None] = []
+    cursor = origin
+    for index, (_number, text) in enumerate(items):
+        window = _READ_REACH if cursor == origin else max(60.0, _verse_search_window(text))
+        hit = _align_found(segments, cursor, cursor + window, text)
+        found.append(hit)
+        if hit:
+            cursor = hit[0] + 1.0
+    placed: list[tuple[int, str, float, float]] = []
+    previous_start, previous_end = origin, origin + 8.0  # tempo de abrir a Bíblia
+    index = 0
+    while index < len(items):
+        if found[index]:
+            start, end = found[index]
+            placed.append((*items[index], start, end))
+            previous_start, previous_end = start, end
+            index += 1
+            continue
+        run_end = index
+        while run_end < len(items) and not found[run_end]:
+            run_end += 1
+        nxt = found[run_end][0] if run_end < len(items) else None
+        count = run_end - index
+        at = previous_end
+        slot = 0.0
+        if nxt is not None:
+            if nxt <= at:  # o vizinho já começou: encaixa entre o começo do anterior e o dele
+                at = max(previous_start + 2.0, min(at, nxt - 2.0 * count))
+            slot = max(2.0, min(5.0, (nxt - at) / count))
+        for number, text in items[index:run_end]:
+            length = slot or max(_verse_duration(text), 5.0)
+            placed.append((number, text, at, at + length))
+            at += length
+        previous_end = at
+        index = run_end
+    return placed
+
+
 def detect_verse_cues(transcript: str, *, load_passage, fetch_chapter) -> list[VerseCue]:
     """Uma faixa por versículo, no trecho em que ele é citado ou lido."""
     segments = parse_segments(transcript)
     cues: list[VerseCue] = []
     seen: set[tuple[str, int, int]] = set()
 
-    def add(book: str, chapter: int, number: int, text: str, origin: float, reach: float = 0.0) -> None:
+    def push(book: str, chapter: int, number: int, text: str, start: float, end: float, priority: int) -> None:
+        cues.append(
+            VerseCue(start=start, end=end, title=f"{book} {chapter}:{number}", body=text,
+                     priority=priority, order=(chapter, number))
+        )
+
+    def add(
+        book: str, chapter: int, number: int, text: str, origin: float, reach: float = 0.0, priority: int = 1
+    ) -> None:
         key = (book, chapter, number)
         if key in seen:
             return
         seen.add(key)
         start, end = _align(segments, origin, origin + max(reach, _verse_search_window(text)), text)
-        cues.append(VerseCue(start=start, end=end, title=f"{book} {chapter}:{number}", body=text))
+        push(book, chapter, number, text, start, end, priority)
 
     # Um instante da fala lê uma passagem só: quem tem versículo ou "a partir do" dito vai primeiro
     # e o capítulo solto de outro lugar ("Zacarias 12, 13, 14" na enumeração) não toma a mesma fala.
     claimed: list[tuple[str, int, float, bool]] = []
     ordered = sorted(
-        _collect_mentions(segments), key=lambda m: (0 if (m.verses or m.from_verse) else 1, m.first)
+        _collect_mentions(segments), key=lambda m: (0 if m.verses else 1 if m.from_verse else 2, m.first)
     )
     for mention in ordered:
         if mention.verses:
             single = "-" not in mention.verses and "," not in mention.verses
-            for number, text in _items_from_passage(load_passage(mention.book, mention.chapter, mention.verses)):
+            items = [
+                (number, text)
+                for number, text in _items_from_passage(load_passage(mention.book, mention.chapter, mention.verses))
+                if (mention.book, mention.chapter, number) not in seen
+            ]
+            if single:
                 # Um versículo anunciado costuma ser lido minutos depois ("Isaías 5, verso 1" ... "eu vou ler"):
                 # a carta entra na hora da leitura, não na do anúncio.
-                add(mention.book, mention.chapter, number, text, mention.first, _READ_REACH if single else 0.0)
-            if single:
+                for number, text in items:
+                    add(mention.book, mention.chapter, number, text, mention.first, _READ_REACH, priority=0)
                 # Um versículo dito ("Salmo 126, versículo 3"): o professor segue lendo em volta dele.
                 chapter_text = fetch_chapter(mention.book, mention.chapter) or {}
                 for number, text, at in _announcement_hits(
                     segments, mention, chapter_text, _SINGLE_REACH, _NEAR_REACH + _JOIN_SPAN
                 ):
                     add(mention.book, mention.chapter, number, text, at)
+            else:
+                for number, text, start, end in _place_range(segments, items, mention.first):
+                    seen.add((mention.book, mention.chapter, number))
+                    push(mention.book, mention.chapter, number, text, start, end, 0)
             continue
         chapter_text = fetch_chapter(mention.book, mention.chapter) or {}
         for number, text, at, strong in _read_verses(segments, mention, chapter_text):
@@ -560,11 +673,25 @@ def detect_verse_cues(transcript: str, *, load_passage, fetch_chapter) -> list[V
             if strong:
                 claimed.append((mention.book, mention.chapter, at, bool(mention.from_verse)))
             add(mention.book, mention.chapter, number, text, at)
-    cues.sort(key=lambda cue: (cue.start, cue.title))
-    packed: list[VerseCue] = []
-    for cue in cues:
-        if packed and cue.start < packed[-1].end:
-            packed[-1].end = max(packed[-1].start + 3, cue.start)
-        if cue.end - cue.start >= 2:
-            packed.append(cue)
-    return packed
+    return _separate(cues)
+
+
+def _separate(cues: list[VerseCue]) -> list[VerseCue]:
+    """Duas cartas não começam juntas: a que o professor disse fica, a achada em volta vem depois.
+
+    Quem começa a menos de 1,6 s da anterior mataria a outra no empacotamento; vai para depois do
+    tempo mínimo da anterior. O que já estava separado não muda.
+    """
+    ordered = sorted(cues, key=lambda cue: (cue.start, cue.priority, cue.order))
+    result: list[VerseCue] = []
+    for cue in ordered:
+        if result and cue.start < result[-1].start + 1.6:
+            shift = result[-1].start + max(_min_screen_time(result[-1].body), 3.0) - cue.start
+            cue.start += shift
+            cue.end += shift
+        if cue.end < cue.start + 2:
+            continue
+        if result and cue.start < result[-1].end:
+            result[-1].end = max(result[-1].start + 3, cue.start)
+        result.append(cue)
+    return result
