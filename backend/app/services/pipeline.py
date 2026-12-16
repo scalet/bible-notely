@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 from backend.app.config import settings
 from backend.app.models import Lecture, Speaker
 from backend.app.runtime import cancel_event, pause_event, pipeline_snapshot, set_pipeline, update_runtime
-from backend.app.services import drive
+from backend.app.services import drive, ledger
 from backend.app.services.identify import identify_speaker
 from backend.app.services.obsidian import export_lecture
 from backend.app.services.pdf import build_summary, render_pdf, summary_plaintext
@@ -35,6 +35,7 @@ class PipelineBusy(RuntimeError):
 
 def _touch(lecture: Lecture) -> None:
     lecture.updated_at = datetime.utcnow()
+    ledger.push_stage(lecture)
 
 
 def work_dirname(filename: str) -> str:
@@ -258,6 +259,26 @@ async def _compress_stage(
         log.info("compressão reaproveitada: %s", result.output)
 
 
+_SKIPPABLE = ("pending", "failed", "needs_review", "skipped", "awaiting_lyrics")
+
+
+def exclude_if_delivered(lecture: Lecture) -> bool:
+    """Marca como excluded o original já entregue e as versões derivadas, segundo o registro."""
+    if lecture.status not in _SKIPPABLE or not lecture.drive_file_id:
+        return False
+    if lecture.manual_restore:  # o usuário restaurou de propósito; o registro não decide por ele
+        return False
+    reason = ledger.delivered_reason(lecture.drive_file_id)
+    if not reason:
+        return False
+    lecture.status = "excluded"
+    lecture.error = reason
+    # Sem _touch: o registro já tem esse arquivo (dos bots) e não pode receber "excluded" por cima.
+    lecture.updated_at = datetime.utcnow()
+    log.info("aula %s fora da fila: %s", lecture.video_filename, reason)
+    return True
+
+
 def sync_drive_videos(db: Session, *, force: bool = False) -> int:
     """Importa o Drive. Sem force, uma checagem de alterações substitui a varredura se nada mudou."""
     if not force and not drive.should_list():
@@ -276,6 +297,8 @@ def sync_drive_videos(db: Session, *, force: bool = False) -> int:
         existing = db.query(Lecture).filter_by(drive_file_id=item["id"]).one_or_none()
         warning = item.get("date_warning") or ""
         if existing:
+            if exclude_if_delivered(existing):
+                continue
             if item.get("size"):
                 existing.video_size = item["size"]
             if item.get("md5"):
@@ -319,6 +342,7 @@ def sync_drive_videos(db: Session, *, force: bool = False) -> int:
             lecture.status = "done"
         elif not pattern_ok:
             log.info("pasta fora do padrão, marcada skipped: %s", item["path"])
+        exclude_if_delivered(lecture)
         db.add(lecture)
         created += 1
     small = (
@@ -413,8 +437,11 @@ def recover_if_idle(db: Session) -> int:
 
 
 def next_pending(db: Session, skip_ids: set[int] | None = None) -> Lecture | None:
-    """Pendentes antes de falhas, para um item failed não travar a fila diária."""
-    skip_ids = skip_ids or set()
+    """Pendentes antes de falhas, para um item failed não travar a fila diária.
+
+    Antes de devolver uma aula consulta o registro compartilhado: o que já foi entregue sai da fila.
+    """
+    skip_ids = set(skip_ids or ())
 
     def _query(status: str):
         query = db.query(Lecture).filter(Lecture.status == status)
@@ -422,15 +449,26 @@ def next_pending(db: Session, skip_ids: set[int] | None = None) -> Lecture | Non
             query = query.filter(~Lecture.id.in_(skip_ids))
         return query
 
+    def _usable(lecture: Lecture | None) -> bool:
+        if lecture is not None and exclude_if_delivered(lecture):
+            db.commit()
+            skip_ids.add(lecture.id)
+            return False
+        return lecture is not None
+
     from backend.app.services.overlays import lyrics_ready
 
     for lecture in _query("awaiting_lyrics").order_by(Lecture.lecture_date.desc(), Lecture.id.desc()).all():
-        if lyrics_ready(db, lecture.id):
+        if lyrics_ready(db, lecture.id) and _usable(lecture):
             return lecture
-    pending = _query("pending").order_by(Lecture.lecture_date.desc(), Lecture.id.desc()).first()
-    if pending:
-        return pending
-    return _query("failed").order_by(Lecture.updated_at.asc(), Lecture.id.asc()).first()
+    for status, order in (
+        ("pending", (Lecture.lecture_date.desc(), Lecture.id.desc())),
+        ("failed", (Lecture.updated_at.asc(), Lecture.id.asc())),
+    ):
+        for lecture in _query(status).order_by(*order).all():
+            if _usable(lecture):
+                return lecture
+    return None
 
 
 RESTART_STAGES = ("transcribe", "summarize", "upload")
@@ -737,6 +775,7 @@ async def _run_locked(db: Session, max_items: int) -> int:
         if imported["errors"]:
             log.warning("fotos não importadas: %s", "; ".join(imported["errors"]))
         set_pipeline(running=True, message="Sincronizando Drive", stage="sync")
+        ledger.begin_run()
         sync_drive_videos(db)
         recover_interrupted(db)
         processed = 0

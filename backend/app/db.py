@@ -78,6 +78,7 @@ def _apply_schema(target: Engine) -> None:
         "mana_lesson_id": "TEXT NOT NULL DEFAULT ''",
         "publish_status": "TEXT NOT NULL DEFAULT ''",
         "publish_error": "TEXT NOT NULL DEFAULT ''",
+        "manual_restore": "INTEGER NOT NULL DEFAULT 0",
     }
     with target.begin() as conn:
         rows = conn.exec_driver_sql("PRAGMA table_info(lectures)").fetchall()

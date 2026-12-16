@@ -42,6 +42,9 @@ class Settings(BaseSettings):
     copilot_model: str = "gpt-4o"
     copilot_base_url: str = "https://models.github.ai/inference"
 
+    # Registro compartilhado (MongoDB `manabiblico`, `ledger_*`). Vazio desliga a integração.
+    mongo_url: str = ""
+
     min_video_bytes: int = 1024**3  # MP4 abaixo disso não entra na lista
 
     whisper_model: str = "medium"
