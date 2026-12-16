@@ -37,9 +37,23 @@ _REF = re.compile(
     rf"(?<![\w])(?P<book>(?:[123]\s?)?(?:{_BOOK_RE}))\.?\s+"
     rf"(?:cap(?:itulo)?\s+)?"
     rf"(?P<ch>\d{{1,3}})"
-    rf"(?:(?:\s*[,:.]\s*|\s+versiculos?\s+)(?P<vlist>\d{{1,3}}(?:\s*(?:e|a|ate|-|–)\s*\d{{1,3}})*))?"
+    rf"(?:(?:\s*[,:]\s*(?:vers(?:iculo|o)s?\s+)?|\.(?=\d)|\s+vers(?:iculo|o)s?\s+)"
+    rf"(?P<vlist>\d{{1,3}}(?:\s*(?:e|a|ate|-|–)\s*\d{{1,3}})*))?"
     rf"(?![\w])"
 )
+# "6 Zacarias" / "capítulo 6 de Zacarias": o capítulo vem antes do livro. Só vale como
+# capítulo sem versículo (o professor diz depois "a partir do verso 9").
+_REF_REV = re.compile(
+    rf"(?<![\w])(?:cap(?:itulo)?\s+)?(?P<ch>\d{{1,3}})\s+(?:de\s+)?(?P<book>(?:{_BOOK_RE}))\.?(?![\w])"
+)
+_FROM_VERSE = re.compile(r"a\s+partir\s+d[oe]s?\s+vers(?:iculo|o)s?\s+(?P<fv>\d{1,3})")
+# Segmentos vizinhos que formam uma frase só: o Whisper corta "1 Samuel" / "capítulo 2, versículo 35".
+_JOIN_SPAN = 15.0
+_JOIN_MAX = 4
+# Depois de anunciar o texto o professor espera os irmãos abrirem a Bíblia antes de ler.
+_READ_REACH = 150.0
+_REF_GAP = 120.0
+_MAX_CHAPTER_VERSES = 16
 _LINE = re.compile(r"^\[(\d+):(\d{2}):(\d{2})\]\s*(.*)$")
 
 
@@ -115,8 +129,9 @@ def _verse_spec(vlist: str | None) -> str:
 
 def parse_spoken_references(text: str) -> list[tuple[str, int, str]]:
     """(livro, capítulo, versículos) na ordem em que aparecem. Capítulo sem versículo fica com ''."""
-    found: list[tuple[str, int, str]] = []
+    found: list[tuple[int, str, int, str]] = []
     prepared = spoken_numbers_to_digits(text)
+    spans: list[tuple[int, int]] = []
     for match in _REF.finditer(prepared):
         book = _canonical(match.group("book"))
         if not book:
@@ -124,8 +139,22 @@ def parse_spoken_references(text: str) -> list[tuple[str, int, str]]:
         verses = _verse_spec(match.group("vlist"))
         if len(match.group("book").strip(" 123.")) <= 3 and not verses:
             continue
-        found.append((book, int(match.group("ch")), verses))
-    return found
+        spans.append(match.span())
+        found.append((match.start(), book, int(match.group("ch")), verses))
+    for match in _REF_REV.finditer(prepared):
+        if any(match.start() < end and start < match.end() for start, end in spans):
+            continue
+        book = _canonical(match.group("book"))
+        if not book or len(match.group("book").strip(" 123.")) <= 3:
+            continue
+        found.append((match.start(), book, int(match.group("ch")), ""))
+    found.sort(key=lambda item: item[0])
+    return [(book, chapter, verses) for _pos, book, chapter, verses in found]
+
+
+def _from_verse(text: str) -> int | None:
+    match = _FROM_VERSE.search(spoken_numbers_to_digits(text))
+    return int(match.group("fv")) if match else None
 
 
 def parse_segments(transcript: str) -> list[Segment]:
@@ -209,14 +238,31 @@ def _phrase_in_order(haystack: list[str], needle: list[str]) -> bool:
     return False
 
 
-def _quotes_verse(window_tokens: list[str], verse: str) -> bool:
+def _paraphrase_cluster(window_tokens: list[str], verse_tokens: list[str]) -> bool:
+    """Três palavras do versículo, na ordem dele, coladas na fala: paráfrase de quem não termina o verso."""
+    first_at: dict[str, int] = {}
+    for position, token in enumerate(verse_tokens):
+        first_at.setdefault(token, position)
+    for start in range(len(window_tokens)):
+        run: list[int] = []
+        for token in window_tokens[start : start + 5]:
+            if token in first_at and first_at[token] not in run:
+                run.append(first_at[token])
+        if len(run) >= 3 and run == sorted(run) and run[-1] - run[0] <= 6:
+            return True
+    return False
+
+
+def _quotes_verse(window_tokens: list[str], verse: str, *, min_shared: int = 3, min_score: float = 0.4) -> bool:
     tokens = content_tokens(verse)
     shared = len(set(window_tokens) & set(tokens))
     score = overlap_score(window_tokens, tokens)
-    if shared >= 4 and score >= 0.4:
+    if shared >= max(4, min_shared) and score >= min_score:
         return True
-    if shared < 3 or len(tokens) < 3:
+    if shared < min_shared or len(tokens) < 3:
         return False
+    if _paraphrase_cluster(window_tokens, tokens):
+        return True
     for index in range(len(tokens) - 2):
         if _phrase_in_order(window_tokens, tokens[index : index + 3]):
             return True
@@ -234,38 +280,146 @@ def _items_from_passage(passage: dict | None) -> list[tuple[int, str]]:
     return items
 
 
+def _joined_windows(segments: list[Segment]) -> list[tuple[float, str]]:
+    """Cada segmento sozinho e junto dos vizinhos próximos, para a referência cortada em linhas."""
+    windows: list[tuple[float, str]] = []
+    for index, segment in enumerate(segments):
+        windows.append((segment.start, segment.text))
+        parts = [segment.text]
+        for follow in segments[index + 1 : index + _JOIN_MAX]:
+            if follow.start - segment.start > _JOIN_SPAN:
+                break
+            parts.append(follow.text)
+            windows.append((segment.start, " ".join(parts)))
+    return windows
+
+
+@dataclass
+class _Mention:
+    book: str
+    chapter: int
+    verses: str
+    first: float
+    last: float
+    from_verse: int | None = None
+
+
+def _collect_mentions(segments: list[Segment]) -> list[_Mention]:
+    """Referências ditas, sem repetir a mesma passagem vista em linhas vizinhas."""
+    raw: list[tuple[float, str, int, str]] = []
+    for at, text in _joined_windows(segments):
+        for book, chapter, verses in parse_spoken_references(text):
+            raw.append((at, book, chapter, verses))
+    raw.sort(key=lambda item: item[0])
+    mentions: list[_Mention] = []
+    for at, book, chapter, verses in raw:
+        if verses:
+            if any(
+                m.verses == verses and (m.book, m.chapter) == (book, chapter) and at - m.last <= 20
+                for m in mentions
+            ):
+                continue
+            mentions.append(_Mention(book, chapter, verses, at, at))
+            continue
+        # Capítulo sem versículo: o anúncio se repete ("Zacarias 6", "6 Zacarias") antes da leitura.
+        same = next(
+            (
+                m
+                for m in reversed(mentions)
+                if not m.verses and (m.book, m.chapter) == (book, chapter) and at - m.last <= _REF_GAP
+            ),
+            None,
+        )
+        if same:
+            same.last = max(same.last, at)
+        else:
+            mentions.append(_Mention(book, chapter, "", at, at))
+    # Já existe leitura com versículo dito na mesma hora: o capítulo solto é só o anúncio dela.
+    mentions = [
+        m
+        for m in mentions
+        if m.verses
+        or not any(
+            o.verses and (o.book, o.chapter) == (m.book, m.chapter) and abs(o.first - m.first) <= 30
+            for o in mentions
+        )
+    ]
+    for mention in mentions:
+        if mention.verses:
+            continue
+        for segment in segments:
+            if mention.first <= segment.start <= mention.last + _REF_GAP:
+                found = _from_verse(segment.text)
+                if found:
+                    mention.from_verse = found
+                    mention.last = max(mention.last, segment.start)
+                    break
+    return mentions
+
+
+def _read_verses(
+    segments: list[Segment], mention: _Mention, chapter_text: dict[int, str]
+) -> list[tuple[int, str, float]]:
+    """Versículos do capítulo lidos depois do anúncio: (número, texto, segundo em que são lidos)."""
+    until = mention.last + _READ_REACH
+    inside = [s for s in segments if mention.first <= s.start <= until]
+    hits: list[tuple[int, str, float]] = []
+    for number, text in sorted(chapter_text.items()):
+        if mention.from_verse and int(number) < mention.from_verse:
+            continue
+        # Só vale se um trecho curto (a linha e as seguintes) cita o versículo.
+        wanted = content_tokens(text)
+        scored: list[tuple[float, float]] = []
+        for index, segment in enumerate(inside):
+            window = [segment]
+            for follow in inside[index + 1 : index + 4]:
+                if follow.start - segment.start > 25:
+                    break
+                window.append(follow)
+            tokens = content_tokens(" ".join(item.text for item in window))
+            if not _quotes_verse(tokens, text):
+                continue
+            scored.append((float(len(set(tokens) & set(wanted))), segment.start))
+        if scored:
+            # A mesma passagem costuma ser repetida e comentada depois: vale a primeira leitura boa
+            # (mais palavras em comum, não a maior fração, que favorece trechos curtos).
+            top = max(score for score, _at in scored)
+            at = min(at for score, at in scored if score >= top * 0.75)
+            hits.append((int(number), text, at))
+    return hits[:_MAX_CHAPTER_VERSES]
+
+
 def detect_verse_cues(transcript: str, *, load_passage, fetch_chapter) -> list[VerseCue]:
     """Uma faixa por versículo, no trecho em que ele é citado ou lido."""
     segments = parse_segments(transcript)
     cues: list[VerseCue] = []
-    seen: set[tuple[str, int, int, int]] = set()
-    for segment in segments:
-        for book, chapter, verses in parse_spoken_references(segment.text):
-            numbers: list[tuple[int, str]] = []
-            if verses:
-                passage = load_passage(book, chapter, verses)
-                numbers = _items_from_passage(passage)
-            else:
-                chapter_text = fetch_chapter(book, chapter) or {}
-                window = " ".join(
-                    item.text for item in segments if segment.start <= item.start <= segment.start + 50
-                )
-                window_tokens = content_tokens(window)
-                scored: list[tuple[float, int, str]] = []
-                for number, text in chapter_text.items():
-                    if not _quotes_verse(window_tokens, text):
-                        continue
-                    score = overlap_score(window_tokens, content_tokens(text))
-                    scored.append((score, int(number), text))
-                scored.sort(key=lambda item: (-item[0], item[1]))
-                numbers = [(number, text) for _score, number, text in scored[:4]]
-            for number, text in numbers:
-                key = (book, chapter, number, int(segment.start))
-                if key in seen:
-                    continue
-                seen.add(key)
-                start, end = _align(segments, segment.start, segment.start + _verse_search_window(text), text)
-                cues.append(VerseCue(start=start, end=end, title=f"{book} {chapter}:{number}", body=text))
+    seen: set[tuple[str, int, int]] = set()
+
+    def add(book: str, chapter: int, number: int, text: str, origin: float) -> None:
+        key = (book, chapter, number)
+        if key in seen:
+            return
+        seen.add(key)
+        start, end = _align(segments, origin, origin + _verse_search_window(text), text)
+        cues.append(VerseCue(start=start, end=end, title=f"{book} {chapter}:{number}", body=text))
+
+    # Um instante da fala lê uma passagem só: quem tem versículo ou "a partir do" dito vai primeiro
+    # e o capítulo solto de outro lugar ("Zacarias 12, 13, 14" na enumeração) não toma a mesma fala.
+    claimed: list[tuple[str, int, float]] = []
+    ordered = sorted(
+        _collect_mentions(segments), key=lambda m: (0 if (m.verses or m.from_verse) else 1, m.first)
+    )
+    for mention in ordered:
+        if mention.verses:
+            for number, text in _items_from_passage(load_passage(mention.book, mention.chapter, mention.verses)):
+                add(mention.book, mention.chapter, number, text, mention.first)
+            continue
+        chapter_text = fetch_chapter(mention.book, mention.chapter) or {}
+        for number, text, at in _read_verses(segments, mention, chapter_text):
+            if any((b, c) != (mention.book, mention.chapter) and abs(at - t) < 20 for b, c, t in claimed):
+                continue
+            claimed.append((mention.book, mention.chapter, at))
+            add(mention.book, mention.chapter, number, text, at)
     cues.sort(key=lambda cue: (cue.start, cue.title))
     packed: list[VerseCue] = []
     for cue in cues:
