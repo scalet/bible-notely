@@ -14,7 +14,37 @@ SALMOS = {
     11: "Porque aos seus anjos dará ordem a teu respeito, para te guardarem em todos os teus caminhos.",
     12: "Eles te sustentarão nas suas mãos, para que não tropeces com o teu pé em pedra.",
 }
-CHAPTERS = {("1 Samuel", 2): SAMUEL, ("Zacarias", 6): ZACARIAS, ("Salmos", 91): SALMOS}
+ROMANOS5 = {
+    1: "Tendo sido, pois, justificados pela fé, tenhamos paz com Deus por nosso Senhor Jesus Cristo;",
+    2: "Pelo qual também temos entrada pela fé a esta graça, na qual estamos firmes, e nos gloriamos na esperança da glória de Deus.",
+    3: "E não somente isto, mas também nos gloriamos nas tribulações, sabendo que a tribulação produz a paciência,",
+    4: "e a paciência a experiência, e a experiência a esperança.",
+    5: "E a esperança não traz confusão, porquanto o amor de Deus está derramado em nossos corações pelo Espírito Santo, que nos foi dado.",
+    11: "E não somente isto, mas também nos gloriamos em Deus por nosso Senhor Jesus Cristo, pelo qual agora temos recebido a reconciliação.",
+}
+MATEUS28 = {
+    19: "Portanto, ide, fazei discípulos de todas as nações, batizando-os em nome do Pai, e do Filho, e do Espírito Santo;",
+    20: "Ensinando-os a guardar todas as coisas que eu vos tenho mandado; e eis que eu estou convosco todos os dias, até à consumação dos séculos. Amém.",
+}
+SALMOS126 = {
+    2: "Então, a nossa boca se encheu de riso, e a nossa língua de cântico; então, se dizia entre os gentios: Grandes coisas fez o Senhor a estes.",
+    3: "Grandes coisas fez o Senhor por nós, e por isso estamos alegres.",
+}
+DEUTERONOMIO21 = {
+    1: "Se na terra que o Senhor teu Deus te dá para a possuíres, for achado algum morto, caído no campo, e não se souber quem o matou,",
+    5: "Então, chegarão os sacerdotes, filhos de Levi, porque o Senhor teu Deus os escolheu para o servirem e para abençoarem em nome do Senhor.",
+    22: "E, quando em alguém houver pecado digno de morte, e for morto, e o pendurares num madeiro,",
+    23: "O seu cadáver não permanecerá toda a noite no madeiro, mas certamente o enterrarás no mesmo dia; porquanto o que é pendurado é maldito de Deus.",
+}
+CHAPTERS = {
+    ("1 Samuel", 2): SAMUEL,
+    ("Zacarias", 6): ZACARIAS,
+    ("Salmos", 91): SALMOS,
+    ("Romanos", 5): ROMANOS5,
+    ("Mateus", 28): MATEUS28,
+    ("Salmos", 126): SALMOS126,
+    ("Deuteronômio", 21): DEUTERONOMIO21,
+}
 
 
 def load_passage(book, chapter, verses):
@@ -47,7 +77,84 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(parse_spoken_references("em Zacarias 6. 6 Zacarias"), [("Zacarias", 6, ""), ("Zacarias", 6, "")])
 
 
+class ParseReferenceTest(unittest.TestCase):
+    def test_numbered_book_is_not_a_chapter_of_the_plain_book(self) -> None:
+        self.assertEqual(parse_spoken_references("2 João 8"), [("2 João", 1, "8")])
+        self.assertEqual(parse_spoken_references("vamos ler a 3 João"), [])
+        self.assertEqual(parse_spoken_references("1 Pedro 2, 9"), [("1 Pedro", 2, "9")])
+        self.assertEqual(parse_spoken_references("6 Zacarias"), [("Zacarias", 6, "")])
+
+    def test_dot_between_chapter_and_verse(self) -> None:
+        self.assertEqual(parse_spoken_references("João 3. 16"), [("João", 3, "16")])
+        self.assertEqual(parse_spoken_references("Salmos 23. 1"), [("Salmos", 23, "1")])
+        self.assertEqual(parse_spoken_references("1 Pedro 2. 9"), [("1 Pedro", 2, "9")])
+
+    def test_dot_before_the_next_reference_is_not_a_verse(self) -> None:
+        self.assertEqual(
+            parse_spoken_references("Zacarias 6. 6 Zacarias"), [("Zacarias", 6, ""), ("Zacarias", 6, "")]
+        )
+        self.assertEqual(
+            parse_spoken_references("Salmos 23. 1 Coríntios 13"), [("Salmos", 23, ""), ("1 Coríntios", 13, "")]
+        )
+
+    def test_spoken_range_between_verses(self) -> None:
+        self.assertEqual(parse_spoken_references("Romanos capítulo 5 Versículo 1 Ao versículo 5"), [("Romanos", 5, "1-5")])
+
+
 class DetectTest(unittest.TestCase):
+    def test_chapter_announced_then_range_read(self) -> None:
+        # 20251005_100127 @47:19: o capítulo vem numa linha e a faixa em outra.
+        found, _ = titles(
+            "[00:47:19] Por favor, abra sua Bíblia em Romanos capítulo 5\n"
+            "[00:47:24] Vamos ler do versículo 1 ao versículo 5\n[00:47:27] Diz a palavra do Senhor\n"
+            "[00:47:32] Romanos capítulo 5\n[00:47:33] Versículo 1\n[00:47:35] Ao versículo 5\n"
+            "[00:47:39] Diz a palavra do Senhor"
+        )
+        self.assertEqual(found, [f"Romanos 5:{n}" for n in range(1, 6)])
+
+    def test_range_said_as_de_x_a_y_and_do_x_ao_y(self) -> None:
+        for phrase in ("de 1 a 5", "do 1 ao 5"):
+            found, _ = titles(f"[00:10:00] abram em Romanos capítulo 5\n[00:10:04] vamos ler {phrase}")
+            self.assertEqual(found, [f"Romanos 5:{n}" for n in range(1, 6)], phrase)
+
+    def test_chapter_only_keeps_the_text_match_scan(self) -> None:
+        found, _ = titles(
+            "[00:10:00] abram em Romanos capítulo 5\n"
+            "[00:10:08] e a paciência a experiência, e a experiência a esperança."
+        )
+        self.assertEqual(found, ["Romanos 5:4"])
+
+    def test_single_verse_still_scans_the_neighbours(self) -> None:
+        # 20260118_085956: "capítulo 28, versículo 20" e o professor lê o 19 antes.
+        found, _ = titles(
+            "[00:41:29] Mateus capítulo 28, versículo 20.\n"
+            "[00:41:46] e ele diz assim ao final, então,\n"
+            "[00:41:48] ide, fazei discípulos de todas as nações,\n"
+            "[00:41:50] batizando-os em nome do Pai, do Filho e do Espírito Santo,\n"
+            "[00:41:54] ensinando-os a guardar todas as coisas que eu vos tenho mandado."
+        )
+        self.assertEqual(found, ["Mateus 28:19", "Mateus 28:20"])
+
+    def test_verse_said_after_the_comma_keeps_the_verse_before_it(self) -> None:
+        # 20260118_095256: "Salmo 126, versículo 3" e a fala segue o 2.
+        found, _ = titles(
+            "[00:40:09] o meu versículo favorito é o Salmo 126, versículo 3,\n"
+            "[00:40:14] então a nossa boca se encheu de riso e a nossa língua de cântico, grandes coisas fez o Senhor a estes"
+        )
+        self.assertIn("Salmos 126:2", found)
+
+    def test_commentary_far_from_the_announcement_is_not_a_card(self) -> None:
+        # 1-EBD: o professor anuncia Deuteronômio 21, 22 e 23 e depois comenta; 21:1 e 21:5 não são lidos.
+        found, _ = titles(
+            "[00:21:09] Deuteronômio 21. Eu convido os irmãos\n[00:21:15] nos versículos 22 e 23.\n"
+            "[00:23:40] o sacerdote e o morto caído no campo, quem o matou, o Senhor teu Deus escolheu os filhos de Levi"
+        )
+        self.assertEqual(found, ["Deuteronômio 21:22", "Deuteronômio 21:23"])
+
+    def test_chapter_enumeration_is_not_a_reading(self) -> None:
+        self.assertEqual(parse_spoken_references("as visões de Zacarias, 12 de Zacarias, 13, 14"), [])
+
+
     def test_reference_split_across_whisper_segments(self) -> None:
         found, _ = titles(
             "[00:26:12] abrissem lá em\n[00:26:13] 1 Samuel\n[00:26:15] vamos\n"

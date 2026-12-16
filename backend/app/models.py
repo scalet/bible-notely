@@ -61,6 +61,8 @@ class Lecture(Base):
     mana_lesson_id: Mapped[str] = mapped_column(String(64), default="")
     publish_status: Mapped[str] = mapped_column(String(32), default="")
     publish_error: Mapped[str] = mapped_column(Text, default="")
+    # Restaurada à mão: o registro compartilhado não a tira da fila de novo.
+    manual_restore: Mapped[bool] = mapped_column(Boolean, default=False)
     status: Mapped[str] = mapped_column(String(32), default="pending", index=True)
     error: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)

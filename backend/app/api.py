@@ -43,7 +43,7 @@ from backend.app.schemas import (
     YouTubeFolderOut,
 )
 from backend.app.services import youtube as youtube_service
-from backend.app.services import drive
+from backend.app.services import drive, ledger
 from backend.app.services.compress import CompressError, merged_config, validate_config
 from backend.app.services.overlays import (
     OverlayError,
@@ -528,6 +528,7 @@ def pipeline_status(db: Session = Depends(get_db)) -> PipelineStatus:
 def pipeline_sync(db: Session = Depends(get_db)) -> dict:
     require_speakers(db)
     try:
+        ledger.begin_run()
         created = sync_drive_videos(db, force=True)
     except drive.DriveError as exc:
         raise HTTPException(400, str(exc)) from exc
@@ -608,6 +609,7 @@ def exclude_lecture(lecture_id: int, db: Session = Depends(get_db)) -> LectureOu
     if _busy_with(lecture):
         raise HTTPException(409, "Aula em uso pelo pipeline; pause ou cancele antes")
     lecture.status = "excluded"
+    lecture.manual_restore = False
     lecture.error = "Excluída da importação pelo usuário"
     lecture.updated_at = datetime.utcnow()
     _remove_local_video(lecture)
@@ -623,6 +625,7 @@ def restore_lecture(lecture_id: int, db: Session = Depends(get_db)) -> LectureOu
     if lecture.error == TOO_SMALL_NOTE:
         raise HTTPException(409, "Vídeo menor que o tamanho mínimo; não pode voltar para a fila")
     lecture.status = "pending"
+    lecture.manual_restore = True
     lecture.error = ""
     lecture.updated_at = datetime.utcnow()
     db.commit()

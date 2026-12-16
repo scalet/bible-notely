@@ -1,9 +1,12 @@
+import logging
 import unittest
-from datetime import date
+from datetime import date, datetime
+from unittest import mock
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
+from backend.app.config import settings
 from backend.app.db import Base
 from backend.app.models import Lecture
 from backend.app.services import ledger
@@ -102,6 +105,55 @@ class LedgerTest(unittest.TestCase):
         self.assertEqual(query, {"_id": "NEW196"})
         self.assertTrue(upsert)
         self.assertEqual(update["$set"]["status"], "transcribing")
+
+    def test_updated_at_is_sao_paulo_time(self) -> None:
+        lecture = self._lecture("NEW196", 13, status="transcribing")
+        lecture.updated_at = datetime(2026, 12, 16, 15, 30, 0)  # UTC no SQLite
+        ledger.push_stage(lecture)
+        stamp = self.fake[ledger.LECTURES].updates[-1][1]["$set"]["updated_at"]
+        self.assertEqual(stamp, "2026-12-16T12:30:00-03:00")
+
+    def test_begin_run_reads_the_registry_once_per_run(self) -> None:
+        calls = []
+        original = self.fake[ledger.DELIVERIES].find
+        self.fake[ledger.DELIVERIES].find = lambda *a, **k: calls.append(1) or original(*a, **k)
+        ledger.begin_run()
+        for _ in range(5):
+            self.assertIsNotNone(ledger.delivered_reason("ORIG195"))
+        self.assertEqual(len(calls), 1)
+        ledger.begin_run()
+        self.assertEqual(len(calls), 2)
+
+    def test_prod_database_or_url_turns_the_ledger_off(self) -> None:
+        ledger._database = self._database
+        for url in ("mongodb://u:p@host/manabiblico-prod", "mongodb+srv://u:p@prod.cluster.example/x"):
+            ledger.reset()
+            with mock.patch.object(settings, "mongo_url", url), self.assertLogs(ledger.log, "WARNING") as logs:
+                self.assertFalse(ledger.enabled())
+                self.assertIsNone(ledger._database())
+            self.assertNotIn(url, "\n".join(logs.output))
+            self.assertNotIn("u:p", "\n".join(logs.output))
+        with mock.patch.object(ledger, "DATABASE", "manabiblico_prod"), mock.patch.object(
+            settings, "mongo_url", "mongodb://host/x"
+        ):
+            ledger.reset()
+            self.assertFalse(ledger.enabled())
+        with mock.patch.object(settings, "mongo_url", "mongodb://host/x"):
+            ledger.reset()
+            self.assertTrue(ledger.enabled())
+
+    def test_client_has_short_timeouts_and_is_reused(self) -> None:
+        ledger._database = self._database
+        with mock.patch.object(settings, "mongo_url", "mongodb://host/x"), mock.patch(
+            "pymongo.MongoClient"
+        ) as client:
+            ledger.reset()
+            ledger._database()
+            ledger._database()
+        self.assertEqual(client.call_count, 1)
+        kwargs = client.call_args.kwargs
+        self.assertEqual((kwargs["connectTimeoutMS"], kwargs["socketTimeoutMS"]), (5000, 5000))
+        self.assertEqual(kwargs["serverSelectionTimeoutMS"], 4000)
 
     def test_disabled_without_mongo_url(self) -> None:
         ledger._database = self._database

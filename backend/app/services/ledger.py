@@ -10,8 +10,9 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from backend.app.config import settings
 
@@ -22,11 +23,19 @@ LECTURES = "ledger_lectures"
 DELIVERIES = "ledger_deliveries"
 ORIGINAL_ROLE = "original"
 RETRY_AFTER = 120.0
-CACHE_TTL = 60.0
+# Uma leitura por execução (begin_run força a releitura); o TTL só protege quem não chama begin_run.
+CACHE_TTL = 900.0
+TIMEOUT_MS = 5000
+
+try:
+    SAO_PAULO: Any = ZoneInfo("America/Sao_Paulo")
+except ZoneInfoNotFoundError:  # sem tzdata (Windows): o Brasil não tem horário de verão desde 2019
+    SAO_PAULO = timezone(timedelta(hours=-3))
 
 _client: Any = None
 _down_until = 0.0
 _cache: tuple[float, "Delivered"] | None = None
+_prod_warned = False
 
 
 @dataclass
@@ -44,8 +53,22 @@ class Delivered:
         return None
 
 
+def _looks_like_prod() -> bool:
+    """O registro é só de homologação: banco ou URL com "prod" desliga o ledger."""
+    return "prod" in DATABASE.lower() or "prod" in (settings.mongo_url or "").lower()
+
+
 def enabled() -> bool:
-    return bool(settings.mongo_url)
+    global _prod_warned
+    if not settings.mongo_url:
+        return False
+    if _looks_like_prod():
+        if not _prod_warned:
+            _prod_warned = True
+            # Sem imprimir a URL: ela carrega as credenciais.
+            log.warning("registro compartilhado desligado: o banco ou a URL parece ser de produção")
+        return False
+    return True
 
 
 def _database():
@@ -57,7 +80,13 @@ def _database():
         if _client is None:
             from pymongo import MongoClient
 
-            _client = MongoClient(settings.mongo_url, serverSelectionTimeoutMS=4000, appname="auto-ebd")
+            _client = MongoClient(
+                settings.mongo_url,
+                serverSelectionTimeoutMS=4000,
+                connectTimeoutMS=TIMEOUT_MS,
+                socketTimeoutMS=TIMEOUT_MS,
+                appname="auto-ebd",
+            )
         return _client[DATABASE]
     except Exception as exc:  # noqa: BLE001 - qualquer falha do registro não pode parar o pipeline
         _fail(exc)
@@ -72,8 +101,15 @@ def _fail(exc: Exception) -> None:
 
 def reset() -> None:
     """Para os testes: esquece cliente, falha e cache."""
-    global _client, _down_until, _cache
-    _client, _down_until, _cache = None, 0.0, None
+    global _client, _down_until, _cache, _prod_warned
+    _client, _down_until, _cache, _prod_warned = None, 0.0, None, False
+
+
+def begin_run() -> Delivered:
+    """Início de uma execução: lê o registro uma vez (o cliente fica em cache) e o resto da execução reusa."""
+    global _cache, _down_until
+    _cache, _down_until = None, 0.0
+    return load_delivered(force=True)
 
 
 def load_delivered(*, force: bool = False) -> Delivered:
@@ -111,11 +147,12 @@ def delivered_reason(drive_file_id: str) -> str | None:
 
 
 def _iso(value: datetime | None) -> str | None:
+    """Horário de Brasília com offset (-03:00). Datas sem fuso do SQLite são UTC."""
     if value is None:
         return None
     if value.tzinfo is None:
         value = value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc).isoformat()
+    return value.astimezone(SAO_PAULO).isoformat()
 
 
 def push_stage(lecture: Any) -> bool:
@@ -136,7 +173,7 @@ def push_stage(lecture: Any) -> bool:
         "uploaded": bool(lecture.uploaded),
         "compressed": bool(lecture.compressed),
         "publish_status": getattr(lecture, "publish_status", None) or "",
-        "updated_at": _iso(lecture.updated_at) or _iso(datetime.utcnow()),
+        "updated_at": _iso(lecture.updated_at) or _iso(datetime.now(timezone.utc)),
         "pipeline_source": "auto-ebd",
     }
     try:

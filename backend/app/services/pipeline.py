@@ -266,6 +266,8 @@ def exclude_if_delivered(lecture: Lecture) -> bool:
     """Marca como excluded o original já entregue e as versões derivadas, segundo o registro."""
     if lecture.status not in _SKIPPABLE or not lecture.drive_file_id:
         return False
+    if lecture.manual_restore:  # o usuário restaurou de propósito; o registro não decide por ele
+        return False
     reason = ledger.delivered_reason(lecture.drive_file_id)
     if not reason:
         return False
@@ -773,6 +775,7 @@ async def _run_locked(db: Session, max_items: int) -> int:
         if imported["errors"]:
             log.warning("fotos não importadas: %s", "; ".join(imported["errors"]))
         set_pipeline(running=True, message="Sincronizando Drive", stage="sync")
+        ledger.begin_run()
         sync_drive_videos(db)
         recover_interrupted(db)
         processed = 0

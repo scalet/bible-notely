@@ -313,6 +313,27 @@ class LectureEndpointsTest(_DbCase):
         assert chosen is not None
         self.assertEqual(chosen.id, lecture.id)
 
+    def test_manual_restore_is_not_excluded_again_by_the_ledger(self) -> None:
+        from backend.app.services import ledger
+
+        delivered = ledger.Delivered(originals={"ledger-1": "2026-12-06-culto-manha"})
+        with mock.patch.object(ledger, "load_delivered", return_value=delivered):
+            lecture = self._add("ledger-1")
+            self.assertIsNone(next_pending(self.db))  # o registro a tira da fila
+            self.assertEqual(self._status(lecture), "excluded")
+            res = self.client.post(f"/api/lectures/{lecture.id}/restore")
+            self.assertEqual(res.status_code, 200)
+            chosen = next_pending(self.db)
+            assert chosen is not None
+            self.assertEqual(chosen.id, lecture.id)
+            self.assertEqual(self._status(lecture), "pending")
+            # Excluir de novo à mão tira a proteção: o registro volta a valer.
+            self.client.post(f"/api/lectures/{lecture.id}/exclude")
+            self.client.post(f"/api/lectures/{lecture.id}/restore")
+            self.client.post(f"/api/lectures/{lecture.id}/exclude")
+            self.db.expire_all()
+            self.assertFalse(self.db.get(Lecture, lecture.id).manual_restore)
+
     def test_restore_refuses_too_small_and_non_excluded(self) -> None:
         small = self._add("small", "excluded", size=GIB - 1)
         small.error = TOO_SMALL_NOTE
